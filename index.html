@@ -2905,6 +2905,40 @@
               <p class="note" id="month-note"></p>
             </section>
 
+            <section class="card" id="uber-trip-ledger">
+              <h2 style="margin: 0 0 8px">Sincronización Uber</h2>
+              <p class="note">Viajes completados e ingresos informados por Uber. El efectivo se muestra por separado del neto. Las jornadas manuales se mantienen separadas para evitar duplicados.</p>
+              <p class="note" id="uber-connection-status" role="status">Iniciá sesión para conectar Uber.</p>
+              <div id="uber-connect-form" class="hidden">
+                <label for="uber-driver">Conductor</label>
+                <select id="uber-driver">
+                  <option value="martin">Martín</option>
+                  <option value="osvaldo">Osvaldo</option>
+                </select>
+                <label for="uber-start-date">Importar desde</label>
+                <input type="date" id="uber-start-date" />
+                <p class="note">Los viajes importados serán visibles para tu equipo en esta web.</p>
+                <button type="button" id="uber-connect">Conectar con Uber</button>
+              </div>
+              <div id="uber-connected-actions" class="hidden">
+                <button type="button" id="uber-sync-now">Sincronizar ahora</button>
+                <button type="button" id="uber-rescan">Revisar desde la fecha inicial</button>
+                <button type="button" id="uber-pair">Vincular teléfono</button>
+                <button type="button" id="uber-disconnect">Desconectar Uber</button>
+                <div id="uber-pair-display" class="hidden">
+                  <p class="note">Pegá este código en Sincronización contable de la app. Vence en 10 minutos.</p>
+                  <input id="uber-pair-code" readonly autocomplete="off" />
+                  <button type="button" id="uber-copy-code">Copiar código</button>
+                </div>
+              </div>
+              <p class="note" id="uber-action-status" role="status"></p>
+              <h3 style="margin: 18px 0 8px">Viajes del mes</h3>
+              <p class="note" id="uber-trip-status" role="status">Iniciá sesión para ver los viajes.</p>
+              <div class="results" id="uber-trip-totals"></div>
+              <div id="uber-trip-days"></div>
+              <div id="uber-trip-list"></div>
+            </section>
+
             <!-- Proyección fin de mes -->
             <section class="card" id="month-projection-card">
               <div
@@ -5665,6 +5699,149 @@
         }
       };
 
+      let uberLedgerRequest = 0;
+      const loadUberTripLedger = async () => {
+        const request = ++uberLedgerRequest;
+        const status = document.getElementById("uber-trip-status");
+        const totals = document.getElementById("uber-trip-totals");
+        const days = document.getElementById("uber-trip-days");
+        const list = document.getElementById("uber-trip-list");
+        if (!status || !totals || !days || !list) return;
+        totals.replaceChildren();
+        days.replaceChildren();
+        list.replaceChildren();
+        const userId = currentUserId;
+        const month = monthFilterInput.value;
+        if (!supabaseClient || !userId || syncMode !== "cloud") {
+          status.textContent = "Iniciá sesión para ver los viajes.";
+          return;
+        }
+        if (!/^\d{4}-\d{2}$/.test(month)) {
+          status.textContent = "Seleccioná un mes.";
+          return;
+        }
+        const [year, monthNumber] = month.split("-").map(Number);
+        const nextMonth = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 10);
+        const start = month + "-01T00:00:00-03:00";
+        const end = nextMonth + "T00:00:00-03:00";
+        status.textContent = "Consultando viajes…";
+        const rows = [];
+        try {
+          for (let offset = 0; ; offset += 500) {
+            const { data, error } = await supabaseClient
+              .from("uber_trips")
+              .select("trip_id,completed_at,amount,cash_collected,currency,driver")
+              .gte("completed_at", start)
+              .lt("completed_at", end)
+              .order("completed_at", { ascending: false })
+              .order("trip_id", { ascending: true })
+              .order("user_id", { ascending: true })
+              .range(offset, offset + 499);
+            if (error) throw error;
+            rows.push(...(data || []));
+            if (!data || data.length < 500) break;
+            if (request !== uberLedgerRequest) return;
+          }
+        } catch (error) {
+          if (request === uberLedgerRequest) {
+            status.textContent = "No se pudieron consultar los viajes importados.";
+          }
+          return;
+        }
+        if (request !== uberLedgerRequest || userId !== currentUserId) return;
+        status.textContent = rows.length
+          ? rows.length + " viajes en el mes."
+          : "No hay viajes importados en este mes.";
+        const amounts = new Map();
+        const cash = new Map();
+        const daily = new Map();
+        const dayFormat = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "America/Argentina/Buenos_Aires", year: "numeric", month: "2-digit", day: "2-digit"
+        });
+        const formatAmount = (amount, currency) => {
+          try {
+            return new Intl.NumberFormat("es-AR", {
+              style: "currency", currency, maximumFractionDigits: 2
+            }).format(amount);
+          } catch (_) {
+            return currency + " " + amount;
+          }
+        };
+        let pending = 0;
+        rows.forEach((row) => {
+          const parts = dayFormat.formatToParts(new Date(row.completed_at));
+          const part = (type) => parts.find((item) => item.type === type).value;
+          const day = part("year") + "-" + part("month") + "-" + part("day");
+          if (!daily.has(day)) daily.set(day, { amounts: new Map(), count: 0, pending: 0 });
+          const group = daily.get(day);
+          group.count++;
+          if (row.cash_collected != null && Number(row.cash_collected) !== 0) {
+            cash.set(row.currency, (cash.get(row.currency) || 0) + Number(row.cash_collected));
+          }
+          if (row.amount == null) group.pending++;
+          else group.amounts.set(row.currency, (group.amounts.get(row.currency) || 0) + Number(row.amount));
+          if (row.amount == null) { pending++; return; }
+          const value = Number(row.amount);
+          amounts.set(row.currency, (amounts.get(row.currency) || 0) + value);
+        });
+        if (pending) status.textContent += " " + pending + " con pago pendiente.";
+        amounts.forEach((amount, currency) => {
+          const line = document.createElement("div");
+          line.className = "result-row";
+          const label = document.createElement("span");
+          label.textContent = "Neto " + currency;
+          const value = document.createElement("strong");
+          value.textContent = formatAmount(amount, currency);
+          line.append(label, value);
+          totals.append(line);
+        });
+        cash.forEach((amount, currency) => {
+          const line = document.createElement("div");
+          line.className = "result-row";
+          const label = document.createElement("span");
+          label.textContent = "Efectivo informado " + currency;
+          const value = document.createElement("strong");
+          value.textContent = formatAmount(amount, currency);
+          line.append(label, value);
+          totals.append(line);
+        });
+        daily.forEach((group, day) => {
+          const line = document.createElement("div");
+          line.className = "result-row";
+          const label = document.createElement("span");
+          label.textContent = day.split("-").reverse().join("/") + " · " + group.count + " viajes";
+          const value = document.createElement("strong");
+          const values = Array.from(group.amounts, ([currency, amount]) => formatAmount(amount, currency));
+          if (group.pending) values.push(group.pending + " pendiente(s)");
+          value.textContent = values.join(" · ");
+          line.append(label, value);
+          days.append(line);
+        });
+        const dateFormat = new Intl.DateTimeFormat("es-AR", {
+          timeZone: "America/Argentina/Buenos_Aires",
+          day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
+        });
+        rows.slice(0, 50).forEach((row) => {
+          const line = document.createElement("div");
+          line.className = "result-row";
+          const date = document.createElement("span");
+          date.textContent = dateFormat.format(new Date(row.completed_at)) + " · " + getDriverLabel(row.driver);
+          const amount = document.createElement("strong");
+          amount.textContent = row.amount == null ? "Pago pendiente" : formatAmount(Number(row.amount), row.currency);
+          if (row.cash_collected != null && Number(row.cash_collected) !== 0) {
+            amount.textContent += " · Efectivo " + formatAmount(Number(row.cash_collected), row.currency);
+          }
+          line.append(date, amount);
+          list.append(line);
+        });
+        if (rows.length > 50) {
+          const note = document.createElement("p");
+          note.className = "note";
+          note.textContent = "Se muestran los 50 viajes más recientes.";
+          list.append(note);
+        }
+      };
+
       const refreshHistory = async () => {
         if (syncMode === "cloud" && supabaseClient && currentUserId) {
           const { data, error } = await supabaseClient
@@ -5682,6 +5859,7 @@
           setHistory(getLocalHistory());
         }
         renderHistoryView();
+        void loadUberTripLedger();
       };
 
       const applySession = async (session) => {
@@ -5704,6 +5882,7 @@
           updateDriverUI();
           setHistory(getLocalHistory());
           renderHistoryView();
+          void loadUberTripLedger();
         }
       };
 
@@ -7084,7 +7263,15 @@
           if (e.target === e.currentTarget) closeDayDetailPopup();
         });
 
-      monthFilterInput.addEventListener("change", renderHistoryView);
+      monthFilterInput.addEventListener("change", () => {
+        renderHistoryView();
+        void loadUberTripLedger();
+      });
+      setInterval(() => {
+        if (!document.hidden && !viewHistory.classList.contains("hidden")) {
+          void loadUberTripLedger();
+        }
+      }, 60000);
       if (driverFilterInput) {
         driverFilterInput.addEventListener("change", renderHistoryView);
       }
@@ -7710,5 +7897,6 @@
       renderRepairs();
       updateStatusBanner();
     </script>
+    <script src="/uber-sync-ui.js"></script>
   </body>
 </html>
