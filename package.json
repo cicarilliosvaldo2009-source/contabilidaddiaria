@@ -1,0 +1,5 @@
+{
+  "name": "contabilidad-diaria-uber",
+  "private": true,
+  "engines": { "node": "22.x" }
+}

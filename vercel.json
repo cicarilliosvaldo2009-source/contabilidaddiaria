@@ -1,0 +1,11 @@
+{
+  "functions": {
+    "api/uber.js": { "maxDuration": 60 }
+  },
+  "rewrites": [
+    { "source": "/api/uber/:action", "destination": "/api/uber?action=:action" }
+  ],
+  "crons": [
+    { "path": "/api/uber/cron", "schedule": "0 5 * * *" }
+  ]
+}
